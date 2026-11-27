@@ -1,71 +1,113 @@
-"""Section 7.3 (final model) - pixel-level MC dropout in the Stage-1 decoder.
+"""Sec. 7.3 (last paragraph) - MC dropout in the Stage 1 decoder.
 
-A decoder variant of the modified DeepLabV3+ with spatial dropout before the classifier, run
-for 30 stochastic passes. Reported: MC-dropout variance ranked wrong pixels (AUROC 0.846 vs
-0.812 for a single pass), image-level uncertainty correlated with Dice (rho = -0.47), and
-referring the 10% most uncertain images raised the mean Dice of the rest by 0.034; the MC mean
-map did not improve Dice. Thirty decoder passes added 31% to the model time.
-The dropout rate (0.3) is an implementation choice; the paper does not state it.
+The Stage 1 checkpoint is loaded into the decoder variant with a Dropout2d layer after the
+refinement convolutions (segmentation.ModifiedDeepLabV3Plus(mc_dropout=p)); only the dropout
+layers are switched to training mode for T = 30 passes (BatchNorm statistics stay fixed).
+
+    pixel level   AUROC of the MC variance for separating wrong from correct pixels, against
+                  the single-pass binary entropy (supervised channels, threshold 0.5)
+    image level   Spearman rho between mean pixel variance and per-image Dice; mean Dice of the
+                  rest after referring the 10% most uncertain images (bootstrap interval of the
+                  gain); Dice of the MC mean map against the single pass
+    cost          time of 30 decoder passes relative to one
 """
 from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
 
+from .data import SegDataset, loader, read_csv, split_rows
 from .metrics import auroc
 from .segmentation import ModifiedDeepLabV3Plus
-from .stats import spearman
 
 
-class MCDropoutDeepLabV3Plus(ModifiedDeepLabV3Plus):
-    """ModifiedDeepLabV3Plus with Dropout2d between the decoder and the classifier."""
-
-    def __init__(self, *args, p: float = 0.3, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.mc_drop = nn.Dropout2d(p)
-        old = self.classifier
-        self.classifier = nn.Sequential(self.mc_drop, old)
-
-    @torch.no_grad()
-    def mc_predict(self, x, passes: int = 30):
-        """-> mean probability (b, C, H, W), variance (b, C, H, W), single-pass probability."""
-        self.eval()
-        single = torch.sigmoid(self(x))
-        self.mc_drop.train()                              # only the dropout layer is stochastic
-        probs = torch.stack([torch.sigmoid(self(x)) for _ in range(passes)])
-        self.mc_drop.eval()
-        return probs.mean(0), probs.var(0), single
+def enable_mc_dropout(net):
+    net.eval()
+    for m in net.modules():
+        if isinstance(m, (nn.Dropout, nn.Dropout2d)):
+            m.train()
+    return net
 
 
-def pixel_error_auroc(prob, score, target, sup, thr: float = 0.5, max_pixels: int = 2_000_000, seed: int = 0):
-    """AUROC of a pixel score (variance, or 1 - |2p - 1| for a single pass) for separating wrong
-    pixels from correct ones, over the annotated channels only."""
-    m = sup[:, :, None, None].expand_as(prob).bool()
-    wrong = ((prob >= thr).float() != target)[m].numpy()
-    s = score[m].numpy()
-    if len(s) > max_pixels:
-        idx = np.random.default_rng(seed).choice(len(s), max_pixels, replace=False)
-        s, wrong = s[idx], wrong[idx]
-    return auroc(s, wrong)
+def _dice(pred, gt):
+    s = pred.sum() + gt.sum()
+    return float(2 * (pred & gt).sum() / s) if s > 0 else float("nan")
 
 
-def dice_per_image(prob, target, sup, thr: float = 0.5, smooth: float = 1.0):
-    pred = (prob >= thr).float()
-    m = sup[:, :, None, None]
-    inter = (pred * target * m).sum(dim=(1, 2, 3))
-    denom = ((pred + target) * m).sum(dim=(1, 2, 3))
-    return ((2 * inter + smooth) / (denom + smooth)).numpy()
-
-
-def image_uncertainty(var, sup):
-    m = sup[:, :, None, None].expand_as(var)
-    return ((var * m).sum(dim=(1, 2, 3)) / m.sum(dim=(1, 2, 3)).clamp_min(1)).numpy()
-
-
-def segmentation_referral(unc, dice, refer_frac: float = 0.1):
-    """Mean Dice of the retained images after referring the most uncertain fraction."""
-    keep = np.argsort(unc, kind="stable")[: int(round((1 - refer_frac) * len(unc)))]
-    return {"dice_all": float(np.mean(dice)), "dice_retained": float(np.mean(dice[keep])),
-            "gain": float(np.mean(dice[keep]) - np.mean(dice)),
-            "spearman_unc_dice": spearman(unc, dice)}
+def run_seg_uncertainty(args):
+    """args: seg_ckpt, csv (seg CSV), split, p, passes, image_size, batch, device, out, seed,
+    max_pixels, refer."""
+    torch.manual_seed(args.seed)
+    device = torch.device(args.device)
+    net = ModifiedDeepLabV3Plus(pretrained=False, mc_dropout=args.p)
+    net.load_state_dict(torch.load(args.seg_ckpt, map_location="cpu", weights_only=True)["state"])
+    net.to(device)
+    rows = split_rows(read_csv(args.csv), args.split)
+    dl = loader(SegDataset(rows, args.image_size), args.batch, False)
+    rng = np.random.default_rng(args.seed)
+    pix_var, pix_ent, pix_wrong = [], [], []
+    img_unc, dice_single, dice_mc = [], [], []
+    t_single = t_mc = 0.0
+    with torch.no_grad():
+        for x, t, s in dl:
+            x = x.to(device)
+            net.eval()
+            t0 = time.perf_counter()
+            p1 = torch.sigmoid(net(x)).cpu()
+            t_single += time.perf_counter() - t0
+            enable_mc_dropout(net)
+            t0 = time.perf_counter()
+            mc = torch.stack([torch.sigmoid(net(x)).cpu() for _ in range(args.passes)])
+            t_mc += time.perf_counter() - t0
+            mean, var = mc.mean(0), mc.var(0, unbiased=False)
+            sup = s.bool()
+            for i in range(len(x)):
+                c = sup[i]
+                if not c.any():
+                    continue
+                gt = t[i][c] > 0.5
+                m_i, v_i, p_i = mean[i][c], var[i][c], p1[i][c]
+                wrong = (m_i >= 0.5) != gt
+                ent = -(p_i.clamp(1e-6, 1 - 1e-6) * p_i.clamp(1e-6, 1 - 1e-6).log()
+                        + (1 - p_i).clamp(1e-6, 1) * (1 - p_i).clamp(1e-6, 1).log())
+                flat = np.arange(gt.numel())
+                if gt.numel() > args.max_pixels // max(len(rows), 1):
+                    flat = rng.choice(gt.numel(), max(args.max_pixels // max(len(rows), 1), 1), replace=False)
+                pix_var.append(v_i.flatten()[flat].numpy())
+                pix_ent.append(ent.flatten()[flat].numpy())
+                pix_wrong.append(wrong.flatten()[flat].numpy())
+                img_unc.append(float(v_i.mean()))
+                dice_single.append(_dice(p_i >= 0.5, gt))
+                dice_mc.append(_dice(m_i >= 0.5, gt))
+    pv, pe, pw = np.concatenate(pix_var), np.concatenate(pix_ent), np.concatenate(pix_wrong)
+    unc, ds, dm = np.array(img_unc), np.array(dice_single), np.array(dice_mc)
+    ok = np.isfinite(ds)
+    from scipy.stats import spearmanr
+    order = np.argsort(unc[ok])
+    keep = order[:int(round((1 - args.refer) * ok.sum()))]
+    dice_ok = ds[ok]
+    gains = []
+    g = np.random.default_rng(args.seed)
+    for _ in range(2000):                               # bootstrap of the referral gain over images
+        idx = g.integers(0, ok.sum(), ok.sum())
+        o = idx[np.argsort(unc[ok][idx])][:int(round((1 - args.refer) * len(idx)))]
+        gains.append(dice_ok[o].mean() - dice_ok[idx].mean())
+    report = {"n_images": int(ok.sum()), "passes": args.passes, "dropout": args.p,
+              "pixel_error_auroc_mc_variance": auroc(pv, pw.astype(bool)),
+              "pixel_error_auroc_single_pass_entropy": auroc(pe, pw.astype(bool)),
+              "spearman_uncertainty_vs_dice": float(spearmanr(unc[ok], ds[ok]).correlation),
+              "mean_dice_single_pass": float(np.nanmean(ds)), "mean_dice_mc_mean_map": float(np.nanmean(dm)),
+              f"dice_gain_referring_{int(args.refer * 100)}pct": {
+                  "mean": float(dice_ok[keep].mean() - dice_ok.mean()),
+                  "ci": [float(np.quantile(gains, 0.025)), float(np.quantile(gains, 0.975))]},
+              "time_overhead_mc_vs_single": float(t_mc / max(t_single, 1e-9))}
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "seg_uncertainty.json").write_text(json.dumps(report, indent=1))
+    print(json.dumps(report, indent=1))
+    return report

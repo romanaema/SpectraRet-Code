@@ -57,8 +57,11 @@ class ModifiedDeepLabV3Plus(nn.Module):
     features -> two 3x3 refinement convs -> x4 upsampling to the input size.
     """
 
-    def __init__(self, n_classes: int = len(SEG_CHANNELS), pretrained: bool = True):
+    def __init__(self, n_classes: int = len(SEG_CHANNELS), pretrained: bool = True, mc_dropout: float = 0.0):
         super().__init__()
+        # decoder variant with MC dropout (Sec. 5.4 / 7.3); parameter-free, so Stage 1
+        # checkpoints load with or without it. 0 = the fixed Stage 1 segmenter.
+        self.dec_drop = nn.Dropout2d(mc_dropout) if mc_dropout > 0 else nn.Identity()
         feats = mobilenet_v2(pretrained).features
         for i in range(14, 18):                  # output stride 32 -> 16, dilated blocks
             dw = feats[i].conv[1][0]
@@ -82,7 +85,7 @@ class ModifiedDeepLabV3Plus(nn.Module):
         h = self.aspp(self.att_enc(self.high(low)))
         h = F.interpolate(h, size=low.shape[-2:], mode="bilinear", align_corners=False)  # step 1
         h = self.att_up1(h)
-        h = self.refine(torch.cat([h, self.low_proj(low)], dim=1))
+        h = self.dec_drop(self.refine(torch.cat([h, self.low_proj(low)], dim=1)))
         h = self.att_up2(h)
         return F.interpolate(self.classifier(h), size=size, mode="bilinear", align_corners=False)  # step 2
 

@@ -11,7 +11,8 @@ Segmentation CSV:   image, split, mask, group
             that image are unknown, not absent, and are left out of the loss.
 
 Augmentation (training only): H/V flips (joint with the mask), brightness +-12,
-contrast [0.9, 1.1]. Images are resized to 128 x 128 and scaled to [-1, 1].
+contrast [0.9, 1.1]; random flips only for the fine-tuned baselines. Images are resized
+(128 x 128 for SpectraRet) and scaled to [-1, 1].
 """
 from __future__ import annotations
 
@@ -63,14 +64,19 @@ def load_rgb(path, size):
     return np.asarray(img, dtype=np.float32)
 
 
-def augment(img, mask=None):
-    """img in 0..255, HWC; mask CHW."""
+def augment(img, mask=None, mode: str = "full"):
+    """img in 0..255, HWC; mask CHW. mode: full (SpectraRet: flips, brightness, contrast) |
+    flips (transformer and disease-specific baselines, Table 7) | none."""
+    if mode == "none":
+        return img, mask
     if random.random() < 0.5:
         img = img[:, ::-1]
         mask = None if mask is None else mask[:, :, ::-1]
     if random.random() < 0.5:
         img = img[::-1]
         mask = None if mask is None else mask[:, ::-1]
+    if mode == "flips":
+        return img, mask
     img = img + random.uniform(-12, 12)
     mean = img.mean(axis=(0, 1), keepdims=True)
     img = (img - mean) * random.uniform(0.9, 1.1) + mean
@@ -84,8 +90,8 @@ def to_tensor(img):
 class GradeDataset(torch.utils.data.Dataset):
     """-> image (3, H, W) in [-1, 1], grades y (3,), label mask m (3,) bool."""
 
-    def __init__(self, rows, size: int = 128, train: bool = False):
-        self.rows, self.size, self.train = rows, size, train
+    def __init__(self, rows, size: int = 128, train: bool = False, aug: str = "full"):
+        self.rows, self.size, self.train, self.aug = rows, size, train, aug
 
     def __len__(self):
         return len(self.rows)
@@ -94,7 +100,7 @@ class GradeDataset(torch.utils.data.Dataset):
         r = self.rows[i]
         img = load_rgb(r["image"], self.size)
         if self.train:
-            img, _ = augment(img)
+            img, _ = augment(img, mode=self.aug)
         g = row_grades(r)
         y = torch.tensor([0 if v is None else v for v in g])
         m = torch.tensor([v is not None for v in g])

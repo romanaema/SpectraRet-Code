@@ -1,5 +1,7 @@
-"""Grading and uncertainty metrics (numpy): QWK, macro-F1, MCC, ECE (15 bins), Brier, NLL,
-AURC and the AUROC of uncertainty for separating errors from correct predictions."""
+"""Grading and uncertainty metrics (numpy, Sec. 6.2): QWK, macro-F1, MCC, accuracy, balanced
+accuracy, per-class sensitivity, one-vs-rest macro-AUC, ECE and MCE (15 bins), Brier, NLL,
+AURC, risk-coverage curve, error reduction at a coverage, and the AUROC of uncertainty for
+separating errors from correct predictions."""
 from __future__ import annotations
 
 import math
@@ -35,15 +37,47 @@ def mcc(y, p, k):
     return float(num / den) if den > 0 else 0.0
 
 
-def ece(y, probs, bins: int = 15):
+def balanced_accuracy(y, p, k):
+    return float(np.mean(per_class_sensitivity(y, p, k)[np.bincount(np.asarray(y), minlength=k) > 0]))
+
+
+def per_class_sensitivity(y, p, k):
+    c = confusion(y, p, k).astype(float)
+    return np.divide(np.diag(c), c.sum(1), out=np.full(k, np.nan), where=c.sum(1) > 0)
+
+
+def _calibration_bins(y, probs, bins):
     conf, pred = probs.max(1), probs.argmax(1)
     edges = np.linspace(0, 1, bins + 1)
-    out = 0.0
     for lo, hi in zip(edges[:-1], edges[1:]):
         s = (conf > lo) & (conf <= hi)
         if s.any():
-            out += s.mean() * abs((pred[s] == y[s]).mean() - conf[s].mean())
-    return float(out)
+            yield s, (pred[s] == y[s]).mean(), conf[s].mean()
+
+
+def ece(y, probs, bins: int = 15):
+    """Expected calibration error over equal-width confidence bins (Guo et al., 2017)."""
+    return float(sum(s.mean() * abs(acc - conf) for s, acc, conf in _calibration_bins(y, probs, bins)))
+
+
+def mce(y, probs, bins: int = 15):
+    """Maximum calibration error over the non-empty bins."""
+    gaps = [abs(acc - conf) for _, acc, conf in _calibration_bins(y, probs, bins)]
+    return float(max(gaps)) if gaps else 0.0
+
+
+def reliability_bins(y, probs, bins: int = 5, min_count: int = 2):
+    """(mean confidence, accuracy, count) per equal-width bin holding >= min_count images (Fig. 7a, b)."""
+    return [(float(conf), float(acc), int(s.sum())) for s, acc, conf in _calibration_bins(y, probs, bins)
+            if s.sum() >= min_count]
+
+
+def macro_auc_ovr(y, probs):
+    """One-versus-rest macro-AUC over the classes present in y (and absent from not all of y)."""
+    y = np.asarray(y)
+    aucs = [auroc(probs[:, c], y == c) for c in range(probs.shape[1])]
+    aucs = [a for a in aucs if not math.isnan(a)]
+    return float(np.mean(aucs)) if aucs else float("nan")
 
 
 def brier(y, probs):
@@ -59,6 +93,37 @@ def aurc(y, probs, unc):
     order = np.argsort(unc, kind="stable")
     err = (probs.argmax(1) != y)[order].astype(float)
     return float((np.cumsum(err) / np.arange(1, len(y) + 1)).mean())
+
+
+def risk_coverage(y, probs, unc):
+    """Risk-coverage curve (Geifman et al., 2019): the most uncertain cases are referred first.
+    Returns coverage (fraction kept) and the error rate of the kept cases (Fig. 7c, d)."""
+    order = np.argsort(unc, kind="stable")
+    err = (probs.argmax(1) != np.asarray(y))[order].astype(float)
+    n = np.arange(1, len(err) + 1)
+    return n / len(err), np.cumsum(err) / n
+
+
+def error_reduction_at_coverage(y, probs, unc, coverage: float = 0.8):
+    """Relative error reduction when the (1 - coverage) most uncertain cases are referred:
+    1 - error(kept) / error(all) (Table 14, 80% coverage)."""
+    y = np.asarray(y)
+    err = probs.argmax(1) != y
+    keep = np.argsort(unc, kind="stable")[:max(1, int(round(coverage * len(y))))]
+    base = err.mean()
+    return float(1 - err[keep].mean() / base) if base > 0 else 0.0
+
+
+def referred_fraction_of_errors(y, probs, unc, cls: int, coverage: float = 0.8):
+    """Fraction of the misclassified images of class `cls` that fall in the referred
+    (1 - coverage) most uncertain cases; random referral gives 1 - coverage (Sec. 7.3)."""
+    y = np.asarray(y)
+    wrong = (probs.argmax(1) != y) & (y == cls)
+    if not wrong.any():
+        return float("nan")
+    referred = np.zeros(len(y), bool)
+    referred[np.argsort(unc, kind="stable")[max(1, int(round(coverage * len(y)))):]] = True
+    return float(referred[wrong].mean())
 
 
 def auroc(scores, labels):
@@ -80,97 +145,40 @@ def auroc(scores, labels):
     return float((ranks[labels].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
 
 
-def mce(y, probs, bins: int = 15):
-    """Maximum calibration error over the same 15 equal-width bins as ECE."""
-    conf, pred = probs.max(1), probs.argmax(1)
-    edges = np.linspace(0, 1, bins + 1)
-    gaps = [abs((pred[s] == y[s]).mean() - conf[s].mean())
-            for lo, hi in zip(edges[:-1], edges[1:]) if (s := (conf > lo) & (conf <= hi)).any()]
-    return float(max(gaps)) if gaps else 0.0
+def entropy(probs):
+    p = np.clip(np.asarray(probs, float), 1e-12, 1)
+    return -(p * np.log(p)).sum(1)
 
 
-def reliability_bins(y, probs, bins: int = 5, min_count: int = 2):
-    """Fig. 7a-b: (mean confidence, accuracy, count) of equal-width bins with >= min_count images."""
-    y, probs = np.asarray(y), np.asarray(probs, float)
-    conf, pred = probs.max(1), probs.argmax(1)
-    edges = np.linspace(0, 1, bins + 1)
-    out = []
-    for lo, hi in zip(edges[:-1], edges[1:]):
-        s = (conf > lo) & (conf <= hi)
-        if s.sum() >= min_count:
-            out.append((float(conf[s].mean()), float((pred[s] == y[s]).mean()), int(s.sum())))
-    return out
-
-
-def risk_coverage(y, probs, unc):
-    """Fig. 7c-d: error rate of the retained cases when the most uncertain are referred first."""
-    order = np.argsort(unc, kind="stable")
-    err = (np.asarray(probs).argmax(1) != np.asarray(y))[order].astype(float)
-    n = len(err)
-    return np.arange(1, n + 1) / n, np.cumsum(err) / np.arange(1, n + 1)
-
-
-def referral(y, probs, unc, coverage: float = 0.8, focus_class=None):
-    """Refer the (1 - coverage) most uncertain cases. Relative error reduction of the retained
-    cases, and (optionally) the share of misclassified images of focus_class that were referred
-    (e.g. Level 4 DR: 0.57 for the head, 0.20 expected under random referral)."""
-    y, probs, unc = np.asarray(y), np.asarray(probs, float), np.asarray(unc, float)
-    wrong = probs.argmax(1) != y
-    n_keep = int(round(coverage * len(y)))
-    keep = np.argsort(unc, kind="stable")[:n_keep]
-    referred = np.ones(len(y), bool)
-    referred[keep] = False
-    e_all, e_keep = wrong.mean(), wrong[keep].mean()
-    out = {"coverage": coverage, "error_all": float(e_all), "error_retained": float(e_keep),
-           "relative_error_reduction": float((e_all - e_keep) / e_all) if e_all > 0 else 0.0}
-    if focus_class is not None:
-        sel = wrong & (y == focus_class)
-        out["referred_share_of_errors_in_class"] = float(referred[sel].mean()) if sel.any() else float("nan")
-    return out
-
-
-def shift_auroc(unc_in, unc_shift):
-    """AUROC of the uncertainty score for separating shifted from in-distribution images."""
-    s = np.concatenate([np.asarray(unc_in, float), np.asarray(unc_shift, float)])
-    lab = np.concatenate([np.zeros(len(unc_in), bool), np.ones(len(unc_shift), bool)])
-    return auroc(s, lab)
-
-
-def uncertainty_metrics(y, probs, k):
+def uncertainty_metrics(y, probs, k, native=None):
+    """Table 6 criteria. `native` is the head's own uncertainty score (Table 13: 1 - max p for
+    the deterministic head, predictive variance for MC dropout, entropy for SNGP-style);
+    the common scores 1 - max p and entropy are always reported as well."""
     y, probs = np.asarray(y), np.asarray(probs, float)
     pred = probs.argmax(1)
     u_max = 1 - probs.max(1)
-    u_ent = -(np.clip(probs, 1e-12, 1) * np.log(np.clip(probs, 1e-12, 1))).sum(1)
+    u_ent = entropy(probs)
     err = pred != y
-    return {"accuracy": float((pred == y).mean()), "qwk": qwk(y, pred, k), "ece": ece(y, probs),
-            "mce": mce(y, probs), "brier": brier(y, probs), "nll": nll(y, probs),
-            "aurc_1-maxp": aurc(y, probs, u_max), "aurc_entropy": aurc(y, probs, u_ent),
-            "err_auroc_1-maxp": auroc(u_max, err), "err_auroc_entropy": auroc(u_ent, err)}
-
-
-def macro_auc(y, probs):
-    """One-versus-rest macro-AUC over the classes present in y (Table 10)."""
-    y, probs = np.asarray(y), np.asarray(probs, float)
-    aucs = [auroc(probs[:, c], y == c) for c in range(probs.shape[1]) if 0 < (y == c).sum() < len(y)]
-    return float(np.mean(aucs)) if aucs else float("nan")
-
-
-def per_class_sensitivity(y, p, k):
-    """Recall of each class (e.g. Level 3 DR 0.734 vs 0.498 for the control)."""
-    c = confusion(y, p, k)
-    return [float(c[i, i] / c[i].sum()) if c[i].sum() else float("nan") for i in range(k)]
-
-
-def balanced_accuracy(y, p, k):
-    s = [v for v in per_class_sensitivity(y, p, k) if not math.isnan(v)]
-    return float(np.mean(s)) if s else 0.0
+    res = {"accuracy": float((pred == y).mean()), "qwk": qwk(y, pred, k), "macro_f1": macro_f1(y, pred, k),
+           "mcc": mcc(y, pred, k), "ece": ece(y, probs), "mce": mce(y, probs),
+           "brier": brier(y, probs), "nll": nll(y, probs),
+           "aurc_1-maxp": aurc(y, probs, u_max), "aurc_entropy": aurc(y, probs, u_ent),
+           "err_auroc_1-maxp": auroc(u_max, err), "err_auroc_entropy": auroc(u_ent, err),
+           "err_reduction_80_1-maxp": error_reduction_at_coverage(y, probs, u_max, 0.8)}
+    if native is not None:
+        res["aurc_native"] = aurc(y, probs, native)
+        res["err_auroc_native"] = auroc(native, err)
+        res["err_reduction_80_native"] = error_reduction_at_coverage(y, probs, native, 0.8)
+    return res
 
 
 def grading_report(y, probs, k):
-    """All grading metrics of the main comparison (Tables 9-10) for one disease."""
+    """Every grading metric of Tables 9 and 10 plus balanced accuracy and per-class
+    sensitivity (Sec. 6.2) for one disease."""
     y, probs = np.asarray(y), np.asarray(probs, float)
-    p = probs.argmax(1)
-    return {"n": len(y), "qwk": qwk(y, p, k), "accuracy": float((p == y).mean()),
-            "macro_f1": macro_f1(y, p, k), "mcc": mcc(y, p, k), "macro_auc": macro_auc(y, probs),
-            "ece": ece(y, probs), "brier": brier(y, probs), "balanced_accuracy": balanced_accuracy(y, p, k),
-            "per_class_sensitivity": per_class_sensitivity(y, p, k)}
+    pred = probs.argmax(1)
+    return {"n": int(len(y)), "qwk": qwk(y, pred, k), "macro_f1": macro_f1(y, pred, k), "mcc": mcc(y, pred, k),
+            "accuracy": float((pred == y).mean()), "balanced_accuracy": balanced_accuracy(y, pred, k),
+            "per_class_sensitivity": [None if math.isnan(v) else float(v) for v in per_class_sensitivity(y, pred, k)],
+            "macro_auc": macro_auc_ovr(y, probs), "ece": ece(y, probs), "mce": mce(y, probs),
+            "brier": brier(y, probs), "nll": nll(y, probs)}

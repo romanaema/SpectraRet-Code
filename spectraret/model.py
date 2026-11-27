@@ -28,11 +28,10 @@ import torch
 import torch.nn as nn
 
 from .config import DISEASES, N_CLASSES, Config
-from .coral import CoralHead
 from .csf import CSF
 from .dsp import DualStreamTokenizer
 from .dsr import DiseaseSpectralRouter
-from .heads import GradingHead
+from .heads import build_head
 from .lsd import LSD
 from .segmentation import ModifiedDeepLabV3Plus, apply_stage1_mask
 
@@ -45,7 +44,7 @@ class Output:
     bands: torch.Tensor        # f (b, B, C, H, W)
     segmented: torch.Tensor    # LSD input (b, C, H, W)
     seg_logits: torch.Tensor | None
-    cum_logits: list | None = None   # CORAL head only: per disease (b, k_d - 1)
+    tokens: torch.Tensor | None = None   # z (b, B, dim), after CSF
 
 
 class SpectraRet(nn.Module):
@@ -62,8 +61,8 @@ class SpectraRet(nn.Module):
         self.tok = DualStreamTokenizer(cfg)                                                 # DSP + band tokens
         self.csf = CSF(cfg.dim, cfg.csf_depth, cfg.csf_heads, cfg.csf_mlp_ratio) if cfg.use_csf else None
         self.dsr = DiseaseSpectralRouter(len(DISEASES), cfg.n_bands, cfg.dim, cfg.dsr, cfg.dsr_temperature)
-        head_cls = {"softmax": GradingHead, "coral": CoralHead}[cfg.head_type]
-        self.heads = nn.ModuleList([head_cls(cfg.dim, k, cfg.head_hidden, cfg.head_dropout) for k in N_CLASSES])
+        self.heads = nn.ModuleList([build_head(cfg.head, cfg.dim, k, cfg.head_hidden, cfg.head_dropout)
+                                    for k in N_CLASSES])
 
     def train(self, mode: bool = True):
         super().train(mode)
@@ -90,17 +89,20 @@ class SpectraRet(nn.Module):
             return x_seg.unsqueeze(1).expand(-1, self.cfg.n_bands, -1, -1, -1)
         return self.lsd(x_seg)
 
-    def forward_from_bands(self, bands):
-        """Band images -> tokens -> (CSF) -> DSR -> heads. SAM-X, band IG and band deletion enter here."""
+    def tokens(self, bands):
+        """Band images -> band tokens z (after CSF when it is switched on)."""
         z = self.tok(bands)
-        if self.csf is not None:
-            z = self.csf(z)
+        return self.csf(z) if self.csf is not None else z
+
+    def forward_from_bands(self, bands, return_tokens: bool = False):
+        """Band images -> tokens -> (CSF) -> DSR -> heads. SAM-X, band IG and band deletion enter here."""
+        z = self.tokens(bands)
         e, w = self.dsr(z)
-        return [head(e[:, d]) for d, head in enumerate(self.heads)], e, w
+        logits = [head(e[:, d]) for d, head in enumerate(self.heads)]
+        return (logits, e, w, z) if return_tokens else (logits, e, w)
 
     def forward(self, x) -> Output:
         x_seg, seg_logits = self.segment(x)
         f = self.bands(x_seg)
-        logits, e, w = self.forward_from_bands(f)
-        cum = [h.last_cum for h in self.heads] if self.cfg.head_type == "coral" else None
-        return Output(logits, e, w, f, x_seg, seg_logits, cum)
+        logits, e, w, z = self.forward_from_bands(f, return_tokens=True)
+        return Output(logits, e, w, f, x_seg, seg_logits, z)

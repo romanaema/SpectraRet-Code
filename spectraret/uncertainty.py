@@ -84,11 +84,22 @@ def fit_head(head: nn.Module, e, y, epochs: int = 40, lr: float = 1e-3, batch: i
 
 
 @torch.no_grad()
-def mc_dropout_predict(head: nn.Module, e, passes: int = 30):
+def mc_dropout_samples(head: nn.Module, e, passes: int = 30):
+    """(passes, n, k) softmax outputs with dropout kept on."""
     head.train()                                         # dropout stays on
-    probs = torch.stack([torch.softmax(head(e), 1) for _ in range(passes)]).mean(0)
+    probs = torch.stack([torch.softmax(head(e), 1) for _ in range(passes)])
     head.eval()
     return probs
+
+
+@torch.no_grad()
+def mc_dropout_predict(head: nn.Module, e, passes: int = 30):
+    return mc_dropout_samples(head, e, passes).mean(0)
+
+
+def predictive_variance(samples):
+    """MC-dropout uncertainty score: variance over passes, summed over classes."""
+    return samples.var(0, unbiased=False).sum(1)
 
 
 def fit_temperature(logits, y):

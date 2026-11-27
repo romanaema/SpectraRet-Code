@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 
 from .cnn_stream import CNNStream
-from .compact_stream import CompactTransformerStream
+from .compact_transformer import CompactTransformerStream
 from .config import ASSIGNMENTS, Config
 from .swinecat_stream import SwinECATStream
 
@@ -33,12 +33,10 @@ class DualStreamTokenizer(nn.Module):
         if self.swin_idx:
             if cfg.transformer == "swinecat":
                 self.swin = SwinECATStream(cfg.dim, cfg.swin_size, cfg.pretrained)
-            elif cfg.transformer == "compact":        # earlier model
-                self.swin = CompactTransformerStream(cfg.dim, cfg.compact_size, cfg.compact_width,
-                                                     cfg.compact_depth, cfg.compact_heads,
-                                                     cfg.compact_patch, cfg.compact_mlp_ratio)
+            elif cfg.transformer == "compact":           # earlier model, trained from scratch
+                self.swin = CompactTransformerStream(cfg.dim, cfg.compact_size)
             else:
-                raise ValueError("transformer must be swinecat or compact")
+                raise ValueError(f"transformer must be swinecat or compact, got {cfg.transformer}")
         self.band_embed = nn.Parameter(nn.init.trunc_normal_(torch.empty(1, cfg.n_bands, cfg.dim), std=0.02))
 
     @staticmethod

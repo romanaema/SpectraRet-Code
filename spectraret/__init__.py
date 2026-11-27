@@ -1,40 +1,59 @@
 """SpectraRet (Fig. 3), one file per module.
 
-    config.py            constants, Config, presets (final model and control arms)
-    backbones.py         ImageNet MobileNetV2 and Swin-V2-Tiny from torchvision
-    segmentation.py      Stage 1: modified DeepLabV3+ and the mask applied to the image
-    lsd.py               LSD: undecimated lifting decomposition into bands B1..B4
-    cnn_stream.py        DSP: frozen MobileNetV2 stream (B1, B2, B3)
-    swinecat_stream.py   DSP: SwinECAT stream, Swin-V2-Tiny + ECA (B3, B4)
-    dsp.py               DSP: dual-stream tokenizer -> band tokens z_1..z_4 + band embedding
-    csf.py               CSF: cross-spectral fusion
-    dsr.py               DSR: disease-spectral router, e_d = sum_b w_b^d z_b
-    heads.py             DR / Glaucoma / AMD softmax heads
-    model.py             SpectraRet: all of the above connected
-    losses.py            masked cross-entropy, Stage 1 BCE + Dice
-    samx.py              SAM-X, band Integrated Gradients, band deletion
-    uncertainty.py       temperature scaling, MC dropout, SNGP-style head
-    metrics.py           QWK, macro-F1, MCC, ECE, Brier, NLL, AURC, error AUROC
-    data.py              CSV datasets and augmentation
-    train.py             Stage 1 and Stage 2 training, evaluation, checkpoint loading
-    studies.py           explanation and uncertainty studies on a trained model
-    selftest.py          random-tensor self-test of the connected model
+Model (Fig. 3)
+    config.py               constants, Config, presets (final model, earlier model, control arms)
+    backbones.py            ImageNet MobileNetV2 and Swin-V2-Tiny from torchvision
+    segmentation.py         Stage 1: modified DeepLabV3+ and the mask applied to the image
+    lsd.py                  LSD: undecimated lifting decomposition into bands B1..B4
+    cnn_stream.py           DSP: frozen MobileNetV2 stream (B1, B2, B3)
+    swinecat_stream.py      DSP: SwinECAT stream, Swin-V2-Tiny + ECA (B3, B4)
+    compact_transformer.py  DSP of the earlier model: compact transformer stream (Sec. 5.6 iv)
+    dsp.py                  DSP: dual-stream tokenizer -> band tokens z_1..z_4 + band embedding
+    csf.py                  CSF: cross-spectral fusion (tested, dropped)
+    dsr.py                  DSR: disease-spectral router, e_d = sum_b w_b^d z_b (learned: dropped)
+    heads.py                DR / Glaucoma / AMD softmax heads; CORAL head (tested, dropped)
+    model.py                SpectraRet: all of the above connected
+    losses.py               masked CE, Stage 1 BCE + Dice, CORAL, routing entropy, faithfulness
 
-    compact_stream.py    earlier model: compact transformer (96 px, two blocks, from scratch)
-    coral.py             ordinal CORAL head and loss (tried, collapsed)
-    prestudy.py          spectral pre-study: CLAHE, db4 DWT band energy, Kruskal-Wallis, eta^2
-    probe.py             linear probe on frozen MobileNetV2 features (learnability screening)
-    splits.py            label encodings, stratified grouped folds, split check
-    stats.py             bootstrap CIs, Wilcoxon + Holm, Friedman / Nemenyi, gate rule
-    xai_input.py         grad x input, IG, occlusion, localization, reference maps, sanity checks
-    seg_uncertainty.py   MC-dropout Stage-1 decoder: pixel AUROC, uncertainty vs Dice, referral
-    jointseg.py          joint grading + segmentation (C1, C2, C3, C3a; U-Net / RMHA decoders)
-    baselines.py         frozen ImageNet CNN baselines and the Gate P1 small CNN
-    external.py          external evaluation: binary glaucoma, AMD detection, Messidor-2 checks
-    cost.py              parameters, MACs, CPU throughput
-    lsd_analysis.py      LSD exactness and band-operator frequency responses
+Training and evaluation
+    data.py                 CSV datasets and augmentation
+    train.py                Stage 1 and Stage 2 training, evaluation, checkpoint loading
+    cv.py                   fold x seed runner (5 folds x 2 seeds), per-run table, OOF predictions
+    metrics.py              QWK, macro-F1, MCC, macro-AUC, ECE, MCE, Brier, NLL, AURC, ...
+    stats.py                bootstrap CIs, Wilcoxon + Holm, Friedman / Nemenyi, gate rule
+
+Data (Sec. 3-4)
+    cohort.py               Table 4 label encodings, grouped stratified folds, split check
+    masks.py                LabelMe polygons / binary masks -> Stage 1 bit masks
+    prestudy.py             Sec. 4 spectral pre-study (db4 band energy, Kruskal-Wallis, eta^2)
+    probe.py                linear probe on frozen MobileNetV2 features (dataset screening)
+
+Experiments
+    gate_p1.py              gate P1: small four-layer CNN on raw / fixed db4 / learnable bands
+    baselines/              ten frozen CNNs, SwinECAT, MedViT V2, MSTNet, AES-Net, XV-AMD
+    samx.py                 SAM-X, band Integrated Gradients, band deletion
+    xai.py                  input-space attributions, localisation, sanity and stability checks
+    studies.py              explanation and uncertainty studies on a trained model
+    uncertainty.py          temperature scaling, MC dropout, SNGP-style head
+    seg_uncertainty.py      MC dropout in the Stage 1 decoder
+    joint.py                Sec. 7.7: joint grading and lesion segmentation (C1, C2, C3, C3a)
+    external.py             transfer and external evaluation (Sec. 6.4)
+    cost.py                 parameters, MACs and CPU throughput (Sec. 6.6, Table 19)
+    figures.py              Figs. 2 and 4-8
+    selftest.py             random-tensor self-test of every module
+
+The torch-free modules (cohort, masks, prestudy, stats, figures) import without torch.
 """
-from .config import DISEASES, N_CLASSES, PRESETS, Config
-from .model import Output, SpectraRet
+from __future__ import annotations
 
 __all__ = ["Config", "PRESETS", "DISEASES", "N_CLASSES", "SpectraRet", "Output"]
+
+
+def __getattr__(name):                                  # lazy, so torch-free modules need no torch
+    if name in ("Config", "PRESETS", "DISEASES", "N_CLASSES"):
+        from . import config
+        return getattr(config, name)
+    if name in ("SpectraRet", "Output"):
+        from . import model
+        return getattr(model, name)
+    raise AttributeError(name)
