@@ -1,50 +1,42 @@
 """Fig. 3, DSP - CNN stream: frozen ImageNet MobileNetV2 on bands B1, B2, B3.
 
-A 1x1 identity-initialised adapter feeds each band at 128 x 128; the pooled stride-32
-features (1280) are projected to a 256-d token. The backbone stays frozen and in eval mode.
+A 1x1 identity-initialised adapter feeds each band at 128 x 128 (Keras MobileNetV2 takes the
+[-1, 1] input scaling of SpectraRet directly); the pooled stride-32 features (1280) are
+projected to a 256-d token. The backbone stays frozen and in inference mode.
 """
 from __future__ import annotations
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+import keras
+import numpy as np
+from keras import layers
 
 from .backbones import mobilenet_v2
+from .layers import resize
 
 
-class ChannelAdapter(nn.Module):
+class ChannelAdapter(layers.Layer):
     """1x1 convolution initialised to the identity."""
 
-    def __init__(self, channels: int = 3):
-        super().__init__()
-        self.conv = nn.Conv2d(channels, channels, 1)
-        with torch.no_grad():
-            self.conv.weight.copy_(torch.eye(channels).view(channels, channels, 1, 1))
-            self.conv.bias.zero_()
+    def __init__(self, channels: int = 3, **kw):
+        super().__init__(**kw)
+        self.conv = layers.Conv2D(channels, 1, kernel_initializer=keras.initializers.Constant(
+            np.eye(channels, dtype=np.float32).reshape(1, 1, channels, channels)), bias_initializer="zeros")
 
-    def forward(self, x):
+    def call(self, x):
         return self.conv(x)
 
 
-class CNNStream(nn.Module):
-    """(n, 3, H, W) band images -> (n, dim) tokens c_b(f_b)."""
+class CNNStream(layers.Layer):
+    """(n, H, W, 3) band images -> (n, dim) tokens c_b(f_b)."""
 
-    def __init__(self, dim: int = 256, size: int = 128, pretrained: bool = True):
-        super().__init__()
+    def __init__(self, dim: int = 256, size: int = 128, pretrained: bool = True, **kw):
+        super().__init__(**kw)
         self.size = size
         self.adapter = ChannelAdapter(3)
-        self.backbone = mobilenet_v2(pretrained).features
-        for p in self.backbone.parameters():
-            p.requires_grad = False
-        self.proj = nn.Linear(1280, dim)
+        self.backbone = mobilenet_v2(size, pretrained)
+        self.backbone.trainable = False
+        self.proj = layers.Dense(dim)
 
-    def train(self, mode: bool = True):
-        super().train(mode)
-        self.backbone.eval()                            # frozen: BatchNorm statistics stay fixed
-        return self
-
-    def forward(self, x):
-        x = self.adapter(x)
-        if x.shape[-1] != self.size:
-            x = F.interpolate(x, size=(self.size, self.size), mode="bilinear", align_corners=False)
-        return self.proj(self.backbone(x).mean(dim=(2, 3)))
+    def call(self, x, training=False):
+        h = self.backbone(resize(self.adapter(x), self.size), training=False)   # frozen: BN statistics fixed
+        return self.proj(keras.ops.mean(h, axis=(1, 2)))

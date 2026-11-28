@@ -3,7 +3,7 @@
     fig2   spectral pre-study (prestudy.json): per-band % difference from the mean of the
            collection medians, and the largest eta^2 per comparison (log scale)
     fig4   fixed LSD: band images of example fundus photographs and the radially averaged
-           magnitude responses of the four band operators (needs torch)
+           magnitude responses of the four band operators (needs TensorFlow)
     fig5   ranking of the models with a valid result on all three diseases, and the
            critical-difference diagram (stats.friedman_nemenyi)
     fig6   forest plot of the fold x seed arms (stats.py summary JSON)
@@ -89,14 +89,14 @@ def fig2(prestudy_json, out):
 def band_frequency_responses(size: int = 128, n_fft: int = 256, n_bins: int = 64):
     """Impulse responses of the four fixed LSD band operators (one colour channel), their
     radially averaged |H(f)| and the energy split at 0.15 and 0.06 cycles / pixel."""
-    import torch
+    import tensorflow as tf
+
     from .lsd import LSD
-    lsd = LSD(4, 9, learnable=False, channels=1).double()
-    x = torch.zeros(1, 1, size, size, dtype=torch.float64)
-    x[0, 0, size // 2, size // 2] = 1.0
-    with torch.no_grad():
-        h = lsd(x)[0, :, 0].numpy()                     # (4, size, size)
-        recon = float(np.abs(h.sum(0) - x[0, 0].numpy()).max())
+    lsd = LSD(4, 9, learnable=False, channels=1, dtype="float64")
+    x = np.zeros((1, size, size, 1))
+    x[0, size // 2, size // 2, 0] = 1.0
+    h = lsd(tf.constant(x)).numpy()[0, ..., 0]          # (4, size, size)
+    recon = float(np.abs(h.sum(0) - x[0, ..., 0]).max())
     f = np.fft.fftshift(np.fft.fftfreq(n_fft))
     fy, fx = np.meshgrid(f, f, indexing="ij")
     rad = np.sqrt(fx ** 2 + fy ** 2)
@@ -114,7 +114,8 @@ def band_frequency_responses(size: int = 128, n_fft: int = 256, n_bins: int = 64
 
 def fig4(out, images=(), labels=(), size: int = 128):
     plt = _plt()
-    import torch
+    import tensorflow as tf
+
     from .data import load_rgb
     from .lsd import LSD
     fr, resp, split, recon = band_frequency_responses(size)
@@ -123,11 +124,10 @@ def fig4(out, images=(), labels=(), size: int = 128):
     gs = fig.add_gridspec(max(n, 1), 7, width_ratios=[1, 1, 1, 1, 1, 0.25, 2.6])
     lsd = LSD(4, 9, learnable=False)
     for i, path in enumerate(images):
-        x = torch.from_numpy(load_rgb(path, size).transpose(2, 0, 1) / 127.5 - 1).float()[None]
-        with torch.no_grad():
-            bands = lsd(x)[0].mean(1).numpy()           # averaged over colour channels
+        x = (load_rgb(path, size) / 127.5 - 1).astype(np.float32)[None]
+        bands = lsd(tf.constant(x)).numpy()[0].mean(-1)  # averaged over colour channels
         ax = fig.add_subplot(gs[i, 0])
-        ax.imshow((x[0].permute(1, 2, 0).numpy() + 1) / 2)
+        ax.imshow((x[0] + 1) / 2)
         ax.set_ylabel(labels[i] if i < len(labels) else "", fontsize=9)
         for b in range(4):
             axb = fig.add_subplot(gs[i, b + 1])

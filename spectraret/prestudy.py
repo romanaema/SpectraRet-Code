@@ -1,6 +1,6 @@
 """Sec. 4, Table 5, Fig. 2 and gate P0 - spectral pre-study of wavelet band energy.
 
-No torch needed (numpy, OpenCV, PyWavelets, scipy).
+No deep-learning framework needed (numpy, OpenCV, PyWavelets, scipy).
 
 Per image: resize to 512 x 512, CLAHE on the lightness channel (clip limit 2.0, 8 x 8 tiles),
 z-score per channel, convert to luma, four-level db4 DWT (PyWavelets). Band energy is the

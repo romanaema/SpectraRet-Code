@@ -1,13 +1,16 @@
-# core (model, training, studies)
-torch>=2.1
-torchvision>=0.16
-numpy>=1.24
+# core (model, training, studies) - the paper's framework: TensorFlow 2.17 with Keras 3
+tensorflow==2.17.*
+keras>=3.0
+numpy>=1.24,<2.0     # TensorFlow 2.17 is built against numpy 1.x
 pillow>=9.0
-scipy>=1.10          # statistics, Kruskal-Wallis, Spearman / Kendall
+scipy>=1.10          # statistics, Kruskal-Wallis, Spearman / Kendall, temperature scaling
 scikit-learn>=1.2    # linear probe
 # spectral pre-study (Sec. 4)
 opencv-python>=4.7   # CLAHE
 PyWavelets>=1.4      # db4 DWT
-# optional
-timm>=0.9            # Xception and Inception-ResNet-v2 frozen baselines
-matplotlib>=3.7      # figures
+# figures
+matplotlib>=3.7
+# one-time conversion of torchvision's ImageNet weights for Swin-V2-T and ViT-B/16
+# (tools/convert_torchvision_weights.py only; not needed for training or inference)
+# torch>=2.1
+# torchvision>=0.16

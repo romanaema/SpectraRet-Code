@@ -1,7 +1,7 @@
 """Stage 1 targets: LabelMe polygons (Russell et al., 2008) and binary mask images -> the
 16-bit channel masks read by data.SegDataset (bit c set where SEG_CHANNELS[c] is present).
 
-No torch needed.
+No deep-learning framework needed.
 
     BMRD_DR lesion polygons (LabelMe JSON, five DR lesion types)   -> labelme_to_mask
     FGADR per-lesion binary PNGs, DRISHTI-GS disc / cup masks        -> binary_masks_to_mask

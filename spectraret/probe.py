@@ -1,8 +1,8 @@
 """Sec. 3.2, Table 2 - linear probe on frozen MobileNetV2 features (dataset screening).
 
 Before any model comparison the probe asked whether a grading folder carries a learnable
-signal: ImageNet MobileNetV2 (frozen, global-average-pooled 1280-d features) followed by a
-multinomial logistic regression, four folds grouped by file stem, QWK of the pooled
+signal: ImageNet MobileNetV2 (Keras, frozen, global-average-pooled 1280-d features) followed
+by a multinomial logistic regression, four folds grouped by file stem, QWK of the pooled
 out-of-fold predictions. It is run per source and, for BMRD, per collection centre ("BMRD
 ranges represent centre-specific results"). A low probe score does not prove poor images
 or wrong labels; it may also reflect acquisition differences or the feature extractor.
@@ -18,25 +18,22 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
-import torch
 
-from .backbones import mobilenet_v2
 from .cohort import encode_label, file_stem, read_inventory, stratified_group_kfold
 from .data import load_rgb
 from .metrics import qwk
 
-IMAGENET_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
-IMAGENET_STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
 
-
-@torch.no_grad()
-def mobilenet_features(paths, size: int = 224, batch: int = 32, device="cpu", pretrained: bool = True):
-    net = mobilenet_v2(pretrained).features.to(device).eval()
+def mobilenet_features(paths, size: int = 224, batch: int = 32, pretrained: bool = True):
+    import keras
+    import tensorflow as tf
+    net = keras.applications.MobileNetV2(input_shape=(size, size, 3), include_top=False, pooling="avg",
+                                         weights="imagenet" if pretrained else None)
+    infer = tf.function(lambda x: net(x, training=False), reduce_retracing=True)
     feats = []
     for s in range(0, len(paths), batch):
-        x = torch.from_numpy(np.stack([load_rgb(p, size) for p in paths[s:s + batch]])).permute(0, 3, 1, 2) / 255.0
-        x = ((x - IMAGENET_MEAN) / IMAGENET_STD).to(device)
-        feats.append(net(x).mean(dim=(2, 3)).cpu().numpy())
+        x = np.stack([load_rgb(p, size) for p in paths[s:s + batch]])
+        feats.append(infer(keras.applications.mobilenet_v2.preprocess_input(x)).numpy())
     return np.concatenate(feats) if feats else np.zeros((0, 1280), np.float32)
 
 
@@ -77,17 +74,14 @@ def main(args):
     out_dir.mkdir(parents=True, exist_ok=True)
     cache = out_dir / "mobilenet_features.npz"
     paths = [r["image"] for r in rows]
+    feats = None
     if cache.exists():
         z = np.load(cache, allow_pickle=False)
         if list(z["paths"]) == paths:
             feats = z["feats"]
             print(f"cached features of {len(paths)} images")
-        else:
-            feats = None
-    else:
-        feats = None
     if feats is None:
-        feats = mobilenet_features(paths, args.image_size, args.batch, args.device)
+        feats = mobilenet_features(paths, args.image_size, args.batch)
         np.savez_compressed(cache, feats=feats, paths=np.array(paths))
     subsets = defaultdict(list)
     for i, r in enumerate(rows):

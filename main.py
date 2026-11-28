@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SpectraRet - entry point for every experiment of the paper. Modules live in spectraret/.
+"""SpectraRet (TensorFlow / Keras) - entry point for every experiment of the paper. Modules live in spectraret/.
 
 Data and pre-study (Sec. 3-4)
     python main.py cohort      --inventory inventory.csv --out folds/              # Table 4 + grouped folds
@@ -11,9 +11,9 @@ Data and pre-study (Sec. 3-4)
 Model (Fig. 3) and its arms
     python main.py demo                                                             # self-test, no data needed
     python main.py train-seg   --csv seg.csv    --out runs/stage1
-    python main.py train       --csv folds/fold_0.csv --seg-ckpt runs/stage1/stage1_best.pt --out runs/final
+    python main.py train       --csv folds/fold_0.csv --seg-ckpt runs/stage1/stage1_best.weights.h5 --out runs/final
     python main.py cv          --folds folds/fold_*.csv --seeds 0 1 --arm final --preset final \\
-                               --seg-ckpt runs/stage1/stage1_best.pt --out runs/cv      # 5 folds x 2 seeds
+                               --seg-ckpt runs/stage1/stage1_best.weights.h5 --out runs/cv      # 5 folds x 2 seeds
     python main.py cv          --folds ... --arm raw_control --preset raw_control --out runs/cv
     python main.py cv          --folds ... --kind finetune --model swinecat --arm swinecat --out runs/cv
     python main.py cv          --folds ... --kind frozen --backbone mobilenet_v2 --seeds 0 1 2 --arm mnv2 ...
@@ -21,12 +21,12 @@ Model (Fig. 3) and its arms
     python main.py stats       --runs runs/cv/runs.csv --reference raw_control --out runs/cv/stats.json
 
 Explanation, uncertainty, transfer, cost
-    python main.py explain     --csv folds/fold_{0..4}.csv --ckpt runs/cv/final/fold_{0..4}/seed_0/best.pt --n 20
-    python main.py localize    --ckpt best.pt --masks seg.csv --group DR --protocol val --out runs/xai
-    python main.py uncertainty --csv folds/fold_*.csv --ckpt .../best.pt ... --disease DR --out runs/unc
-    python main.py seg-uncertainty --seg-ckpt runs/stage1/stage1_best.pt --csv seg.csv --out runs/segunc
+    python main.py explain     --csv folds/fold_{0..4}.csv --ckpt runs/cv/final/fold_{0..4}/seed_0/best.weights.h5 --n 20
+    python main.py localize    --ckpt best.weights.h5 --masks seg.csv --group DR --protocol val --out runs/xai
+    python main.py uncertainty --csv folds/fold_*.csv --ckpt .../best.weights.h5 ... --disease DR --out runs/unc
+    python main.py seg-uncertainty --seg-ckpt runs/stage1/stage1_best.weights.h5 --csv seg.csv --out runs/segunc
     python main.py joint       --grade-csv folds/fold_0.csv --seg-csv seg.csv --config C3 --out runs/joint
-    python main.py external    --ckpt best.pt --csv acrima.csv --task glaucoma_binary --out runs/ext
+    python main.py external    --ckpt best.weights.h5 --csv acrima.csv --task glaucoma_binary --out runs/ext
     python main.py cost        --out runs/cost
     python main.py figure      --fig 4 --images a.jpg b.jpg c.jpg --labels DR AMD Glaucoma --out figs/fig4.png
 
@@ -34,22 +34,28 @@ Presets (spectraret/config.py): final (default) | full | learnable_lsd | inverte
 raw_control | coral | earlier_no_spectral | earlier_fixed_lsd | earlier | earlier_csf |
 earlier_dsr | earlier_inverted_dsr | earlier_swap_clean | earlier_learnable_lsd
 CSV formats: spectraret/data.py (grading, segmentation), spectraret/cohort.py (inventory).
+Framework: TensorFlow 2.17 with Keras 3. Swin-V2-T (SwinECAT) and ViT-B/16 (XV-AMD) need their
+ImageNet weights converted once: python tools/convert_torchvision_weights.py --model swin_v2_t
 Requirements: requirements.txt. cohort / check-splits / labelme / prestudy / stats / figure 2, 5-8
-run without torch.
+run without TensorFlow.
 """
 from __future__ import annotations
 
 import argparse
 import glob
+import os
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")      # quieter TensorFlow start-up
 
 DISEASES = ("DR", "Glaucoma", "AMD")
 
 
 def _device(arg):
-    if arg:
-        return arg
-    import torch
-    return "cuda" if torch.cuda.is_available() else "cpu"
+    """cpu hides the GPUs from TensorFlow; gpu (or nothing) lets TensorFlow use them when present."""
+    if arg == "cpu":
+        import tensorflow as tf
+        tf.config.set_visible_devices([], "GPU")
+    return arg or "auto"
 
 
 def make_config(args):
@@ -80,7 +86,8 @@ def _expand(paths):
 
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--device", default=None, help="cpu | cuda (default: cuda when available)")
+    common.add_argument("--device", default=None, choices=["cpu", "gpu"],
+                        help="cpu hides the GPUs; default: TensorFlow uses a GPU when present")
     common.add_argument("--seed", type=int, default=0)
     common.add_argument("--batch", type=int, default=32)
     common.add_argument("--workers", type=int, default=0)

@@ -1,92 +1,95 @@
 """Losses: masked cross-entropy (Eq. 4) for Stage 2, masked BCE + Dice for Stage 1, and the
-development terms (CORAL, routing entropy, faithfulness)."""
+development terms (CORAL, routing entropy, faithfulness). Written with masks instead of
+boolean indexing so that they trace into a tf.function with static shapes."""
 from __future__ import annotations
 
-import torch
-import torch.nn.functional as F
+import tensorflow as tf
 
 from .config import Config
 from .dsr import routing_entropy
 from .heads import coral_loss
 
 
+def _get(out, key):
+    return out[key] if isinstance(out, dict) else getattr(out, key)
+
+
 def masked_ce(logits_list, y, mask):
     """Cross-entropy averaged over the labelled (image, disease) pairs; mask (b, D) bool."""
-    total, n = 0.0, 0
+    total, n = 0.0, 0.0
     for d, lg in enumerate(logits_list):
-        m = mask[:, d]
-        if m.any():
-            total = total + F.cross_entropy(lg[m], y[m, d], reduction="sum")
-            n += int(m.sum())
-    return total / max(n, 1)
+        m = tf.cast(mask[:, d], lg.dtype)
+        ce = tf.nn.sparse_softmax_cross_entropy_with_logits(labels=tf.cast(y[:, d], tf.int32), logits=lg)
+        total += tf.reduce_sum(ce * m)
+        n += tf.reduce_sum(m)
+    return total / tf.maximum(n, 1.0)
 
 
-def masked_coral(model, embedding, y, mask):
+def masked_coral(model, embedding, y, mask, training=True):
     """CORAL loss averaged over the labelled (image, disease) pairs."""
-    total, n = 0.0, 0
+    total, n = 0.0, 0.0
     for d, head in enumerate(model.heads):
-        m = mask[:, d]
-        if m.any():
-            total = total + coral_loss(head.cumulative_logits(embedding[m, d]), y[m, d]).sum()
-            n += int(m.sum())
-    return total / max(n, 1)
+        m = tf.cast(mask[:, d], embedding.dtype)
+        total += tf.reduce_sum(coral_loss(head.cumulative_logits(embedding[:, d], training), y[:, d]) * m)
+        n += tf.reduce_sum(m)
+    return total / tf.maximum(n, 1.0)
 
 
-def faithfulness_loss(model, out, top_k: int = 2):
+def faithfulness_loss(model, out, top_k: int = 2, training=True):
     """Implemented but never activated in the paper (Sec. 5.6), because it needs a
     non-uniform router. The prediction from the evidence re-formed with only the top-k
     routed bands of each disease should match the full prediction:
         L = mean_d KL( p_d(e_d) || p_d(e_d^top-k) ).
     (The paper does not give the formula; this is our implementation of its stated aim.)"""
-    w, z = out.routing, out.tokens                      # (b, D, B), (b, B, dim)
-    keep = torch.zeros_like(w).scatter_(-1, w.topk(top_k, -1).indices, 1.0)
-    w_top = w * keep
-    w_top = w_top / w_top.sum(-1, keepdim=True).clamp_min(1e-8)
-    e_top = torch.einsum("bdk,bkc->bdc", w_top, z)
+    w, z = _get(out, "routing"), _get(out, "tokens")              # (b, D, B), (b, B, dim)
+    thresh = tf.math.top_k(w, top_k).values[..., -1:]
+    w_top = tf.where(w >= thresh, w, tf.zeros_like(w))
+    w_top = w_top / tf.maximum(tf.reduce_sum(w_top, -1, keepdims=True), 1e-8)
+    e_top = tf.matmul(w_top, z)
     loss = 0.0
     for d, head in enumerate(model.heads):
-        p_full = F.log_softmax(out.logits[d], 1)
-        p_top = F.log_softmax(head(e_top[:, d]), 1)
-        loss = loss + F.kl_div(p_top, p_full, log_target=True, reduction="batchmean")
+        p_full = tf.nn.log_softmax(_get(out, "logits")[d], -1)
+        p_top = tf.nn.log_softmax(head(e_top[:, d], training=training), -1)
+        loss += tf.reduce_mean(tf.reduce_sum(tf.exp(p_full) * (p_full - p_top), -1))
     return loss / len(model.heads)
 
 
-def spectraret_loss(out, y, mask, cfg: Config, model=None):
+def spectraret_loss(out, y, mask, cfg: Config, model=None, training=True):
     """Masked CE (or CORAL) + reconstruction check (zero up to rounding) + routing entropy
     (learned DSR) + faithfulness (learned DSR, weight 0 by default)."""
     if cfg.head == "coral":
         if model is None:
             raise ValueError("the CORAL loss needs the model (its cumulative logits)")
-        loss = masked_coral(model, out.embedding, y, mask)
+        loss = masked_coral(model, _get(out, "embedding"), y, mask, training)
     else:
-        loss = masked_ce(out.logits, y, mask)
+        loss = masked_ce(_get(out, "logits"), y, mask)
     if not cfg.raw_control and cfg.lambda_recon > 0:
-        loss = loss + cfg.lambda_recon * (out.segmented - out.bands.sum(1)).pow(2).mean()
+        recon = _get(out, "segmented") - tf.reduce_sum(_get(out, "bands"), axis=1)
+        loss += cfg.lambda_recon * tf.reduce_mean(tf.square(recon))
     if cfg.dsr == "learned" and cfg.lambda_sparsity > 0:
-        loss = loss + cfg.lambda_sparsity * routing_entropy(out.routing)
+        loss += cfg.lambda_sparsity * routing_entropy(_get(out, "routing"))
     if cfg.dsr == "learned" and cfg.lambda_faith > 0:
         if model is None:
             raise ValueError("the faithfulness loss needs the model (its heads)")
-        loss = loss + cfg.lambda_faith * faithfulness_loss(model, out, cfg.faith_top_k)
+        loss += cfg.lambda_faith * faithfulness_loss(model, out, cfg.faith_top_k, training)
     return loss
 
 
+def masked_seg_terms(logits, target, sup, smooth: float = 1.0):
+    """(BCE, 1 - soft Dice) on the annotated (image, channel) pairs; channels-last logits and
+    target (b, H, W, C), sup (b, C) = 1 where channel c of image i was annotated."""
+    sup = tf.cast(sup, logits.dtype)
+    m = sup[:, None, None, :]
+    bce = tf.reduce_mean(tf.nn.sigmoid_cross_entropy_with_logits(labels=target, logits=logits), axis=[1, 2])
+    bce = tf.reduce_sum(bce * sup) / tf.maximum(tf.reduce_sum(sup), 1e-6)
+    p = tf.sigmoid(logits)
+    inter = tf.reduce_sum(p * target * m, axis=[0, 1, 2])
+    denom = tf.reduce_sum((p + target) * m, axis=[0, 1, 2])
+    dice = (2 * inter + smooth) / (denom + smooth)
+    valid = tf.cast(tf.reduce_sum(sup, 0) > 0, logits.dtype)
+    return bce, tf.reduce_sum((1 - dice) * valid) / tf.maximum(tf.reduce_sum(valid), 1e-6)
+
+
 def masked_seg_loss(logits, target, sup, smooth: float = 1.0):
-    """BCE + soft Dice on the annotated (image, channel) pairs only. sup (b, C) is 1 where
-    channel c of image i was annotated."""
     bce, dice_loss = masked_seg_terms(logits, target, sup, smooth)
     return bce + dice_loss
-
-
-def masked_seg_terms(logits, target, sup, smooth: float = 1.0):
-    """(BCE, 1 - soft Dice) on the annotated (image, channel) pairs, returned separately so
-    joint.py can weight them by learned uncertainty."""
-    m = sup[:, :, None, None]
-    bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none").mean(dim=(2, 3))
-    bce = (bce * sup).sum() / sup.sum().clamp_min(1e-6)
-    p = logits.sigmoid()
-    inter = (p * target * m).sum(dim=(0, 2, 3))
-    denom = ((p + target) * m).sum(dim=(0, 2, 3))
-    dice = (2 * inter + smooth) / (denom + smooth)
-    valid = (sup.sum(0) > 0).float()
-    return bce, ((1 - dice) * valid).sum() / valid.sum().clamp_min(1e-6)

@@ -6,28 +6,19 @@ on in preset "full".
 """
 from __future__ import annotations
 
-import torch.nn as nn
+from keras import layers
+
+from .layers import PreNormBlock
 
 
-class CrossBandBlock(nn.Module):
-    """Pre-norm transformer block: every band token attends to all band tokens."""
-
-    def __init__(self, dim: int, heads: int = 4, mlp_ratio: float = 2.0, drop: float = 0.0):
-        super().__init__()
-        self.n1 = nn.LayerNorm(dim, eps=1e-6)
-        self.attn = nn.MultiheadAttention(dim, heads, dropout=drop, batch_first=True)
-        self.n2 = nn.LayerNorm(dim, eps=1e-6)
-        hidden = int(dim * mlp_ratio)
-        self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Dropout(drop), nn.Linear(hidden, dim))
-
-    def forward(self, z):                               # (b, B, dim)
-        h = self.n1(z)
-        z = z + self.attn(h, h, h, need_weights=False)[0]
-        return z + self.mlp(self.n2(z))
-
-
-class CSF(nn.Sequential):
+class CSF(layers.Layer):
     """(b, B, dim) -> (b, B, dim)."""
 
-    def __init__(self, dim: int, depth: int = 2, heads: int = 4, mlp_ratio: float = 2.0):
-        super().__init__(*[CrossBandBlock(dim, heads, mlp_ratio) for _ in range(depth)])
+    def __init__(self, dim: int, depth: int = 2, heads: int = 4, mlp_ratio: float = 2.0, **kw):
+        super().__init__(**kw)
+        self.blocks = [PreNormBlock(dim, heads, mlp_ratio) for _ in range(depth)]
+
+    def call(self, z, training=False):
+        for blk in self.blocks:
+            z = blk(z, training=training)
+        return z

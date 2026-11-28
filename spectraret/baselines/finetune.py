@@ -9,9 +9,10 @@ MSTNet 96.
                  run on the same folds and seeds as SpectraRet (5 folds x 2 seeds). It is the
                  SwinECAT stream of SpectraRet with a k-way projection, fed the same [-1, 1] input.
     medvit_v2    MedViT V2 (Manzari et al., 2025), from scratch
-    mstnet       MSTNet (Wei et al., 2025), DR
-    aesnet       AES-Net (D. Das et al., 2024), glaucoma
-    xvamd        XV-AMD (El-Khalek et al., 2025), AMD: ImageNet ViT-B/16 fine-tuned (85.8 M)
+    mstnet       MSTNet (Wei et al., 2025), DR, from scratch
+    aesnet       AES-Net (D. Das et al., 2024), glaucoma, ImageNet ResNet-50 (Keras preprocessing)
+    xvamd        XV-AMD (El-Khalek et al., 2025), AMD: ImageNet ViT-B/16 fine-tuned (85.8 M,
+                 torchvision weights converted once, ImageNet mean / std normalisation)
 """
 from __future__ import annotations
 
@@ -19,70 +20,77 @@ import json
 import time
 from pathlib import Path
 
+import keras
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+import tensorflow as tf
 
 from ..config import DISEASES, N_CLASSES
 from ..data import GradeDataset, loader, read_csv, row_grades, split_rows
 from ..metrics import grading_report, qwk
-from ..swinecat_stream import SwinECATStream
-from .frozen_cnn import ImageNetNorm
 
 DEFAULT_SIZE = {"swinecat": 256, "medvit_v2": 224, "mstnet": 96, "aesnet": 224, "xvamd": 224}
 DR_SIZE = {"medvit_v2": 128, "mstnet": 96}
 DEFAULT_BATCH = {"swinecat": 16, "medvit_v2": 16, "mstnet": 32, "aesnet": 16, "xvamd": 16}
 PRIMARY_DISEASE = {"mstnet": "DR", "aesnet": "Glaucoma", "xvamd": "AMD"}
+MEAN = np.array([0.485, 0.456, 0.406], np.float32)
+STD = np.array([0.229, 0.224, 0.225], np.float32)
 
 
-class Normalised(nn.Module):
-    def __init__(self, net, imagenet: bool = True):
-        super().__init__()
-        self.norm = ImageNetNorm() if imagenet else nn.Identity()
-        self.net = net
+class Classifier(keras.Model):
+    """Input in [-1, 1] -> the network's own preprocessing -> logits."""
 
-    def forward(self, x):
-        return self.net(self.norm(x))
+    def __init__(self, net, preprocess: str = "none", **kw):
+        super().__init__(**kw)
+        self.net, self.preprocess = net, preprocess
+
+    def build(self, input_shape):
+        self.built = True
+
+    def call(self, x, training=False):
+        if self.preprocess == "imagenet":
+            x = ((x + 1) / 2 - MEAN) / STD
+        elif self.preprocess == "caffe":                 # Keras ResNet-50
+            x = keras.applications.resnet.preprocess_input((x + 1) * 127.5)
+        return self.net(x, training=training)
 
 
 def build_finetune_model(name: str, n_classes: int, pretrained: bool = True, size: int | None = None):
     name = name.lower()
+    size = size or DEFAULT_SIZE.get(name)
     if name == "swinecat":
-        return SwinECATStream(dim=n_classes, size=size or 256, pretrained=pretrained)  # proj = classifier
-    if name == "medvit_v2":
+        from ..swinecat_stream import SwinECATStream
+        m = Classifier(SwinECATStream(dim=n_classes, size=size, pretrained=pretrained))  # proj = classifier
+    elif name == "medvit_v2":
         from .medvit_v2 import MedViTV2
-        return Normalised(MedViTV2(n_classes))
-    if name == "mstnet":
+        m = Classifier(MedViTV2(n_classes), "imagenet")
+    elif name == "mstnet":
         from .mstnet import MSTNet
-        return Normalised(MSTNet(n_classes, size=size or 96))
-    if name == "aesnet":
+        m = Classifier(MSTNet(n_classes, size=size), "imagenet")
+    elif name == "aesnet":
         from .aesnet import AESNet
-        return Normalised(AESNet(n_classes, pretrained))
-    if name == "xvamd":
-        from torchvision.models import ViT_B_16_Weights, vit_b_16
-        m = vit_b_16(weights=ViT_B_16_Weights.IMAGENET1K_V1 if pretrained else None)
-        m.heads = nn.Linear(m.hidden_dim, n_classes)
-        return Normalised(m)
-    raise ValueError(f"unknown model {name}; choose from {sorted(DEFAULT_SIZE)}")
+        m = Classifier(AESNet(n_classes, pretrained, size), "caffe")
+    elif name == "xvamd":
+        from ..backbones import vit_b_16
+        m = Classifier(vit_b_16(pretrained, n_classes), "imagenet")
+    else:
+        raise ValueError(f"unknown model {name}; choose from {sorted(DEFAULT_SIZE)}")
+    m(tf.zeros((1, size, size, 3)))
+    return m
 
 
-@torch.no_grad()
-def _predict(model, dl, device, d):
-    model.eval()
+def _predict(model, dl, d):
+    infer = tf.function(lambda x: tf.nn.softmax(model(x, training=False)), reduce_retracing=True)
     probs, ys = [], []
     for x, y, _ in dl:
-        probs.append(torch.softmax(model(x.to(device)), 1).cpu())
+        probs.append(infer(x).numpy())
         ys.append(y[:, d])
-    return torch.cat(probs).numpy(), torch.cat(ys).numpy()
+    return np.concatenate(probs), np.concatenate(ys)
 
 
 def train_finetune(args):
-    """args: csv, out, model, seed, device, batch, workers, epochs, patience, diseases,
+    """args: csv, out, model, seed, batch, workers, epochs, patience, diseases,
     image_size (optional), no_pretrained."""
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
-    device = torch.device(args.device)
+    keras.utils.set_random_seed(args.seed)
     rows = read_csv(args.csv)
     parts = {s: split_rows(rows, s) for s in ("train", "val", "test")}
     out_dir = Path(args.out)
@@ -101,41 +109,47 @@ def train_finetune(args):
         size = getattr(args, "image_size", None) or (DR_SIZE.get(args.model) if name == "DR" else None) \
             or DEFAULT_SIZE[args.model]
         batch = args.batch or DEFAULT_BATCH[args.model]
-        model = build_finetune_model(args.model, k, not getattr(args, "no_pretrained", False), size).to(device)
+        model = build_finetune_model(args.model, k, not getattr(args, "no_pretrained", False), size)
         tr = loader(GradeDataset(sel["train"], size, True, aug="flips"), batch, True, args.workers)
         va = loader(GradeDataset(sel["val"], size), batch, False, args.workers)
-        opt = torch.optim.AdamW(model.parameters(), lr=3e-5, weight_decay=1e-4)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(args.epochs * len(tr), 1))
+        sched = keras.optimizers.schedules.CosineDecay(3e-5, decay_steps=max(args.epochs * len(tr), 1))
+        opt = keras.optimizers.AdamW(sched, weight_decay=1e-4)
+        tvars = model.trainable_variables
+        opt.build(tvars)
+
+        @tf.function(reduce_retracing=True)
+        def step(x, y):
+            with tf.GradientTape() as tape:
+                loss = tf.reduce_mean(tf.nn.sparse_softmax_cross_entropy_with_logits(y, model(x, training=True)))
+            grads = tape.gradient(loss, tvars)
+            opt.apply_gradients([(g, v) for g, v in zip(grads, tvars) if g is not None])
+            return loss
+
         best, wait, log = -1e9, 0, []
-        ckpt = out_dir / f"best_{name}.pt"
+        ckpt = out_dir / f"best_{name}.weights.h5"
         for ep in range(1, args.epochs + 1):
-            model.train()
             t0, tot, n = time.time(), 0.0, 0
             for x, y, _ in tr:
-                loss = F.cross_entropy(model(x.to(device)), y[:, d].to(device))
-                opt.zero_grad()
-                loss.backward()
-                opt.step()
-                sched.step()
-                tot, n = tot + float(loss) * len(x), n + len(x)
-            p, yv = _predict(model, va, device, d)
+                tot += float(step(x, y[:, d])) * len(x)
+                n += len(x)
+            p, yv = _predict(model, va, d)
             score = qwk(yv, p.argmax(1), k)
             log.append({"disease": name, "epoch": ep, "loss": tot / max(n, 1), "val_qwk": score,
                         "sec": time.time() - t0})
             print(json.dumps(log[-1]), flush=True)
             if score > best:
                 best, wait = score, 0
-                torch.save(model.state_dict(), ckpt)
+                model.save_weights(str(ckpt))
             else:
                 wait += 1
                 if wait >= args.patience:
                     break
         (out_dir / f"train_log_{name}.json").write_text(json.dumps(log, indent=1))
-        model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
+        model.load_weights(str(ckpt))
         report[f"best_val_qwk_{name}"] = best
         if sel["test"]:
             te = loader(GradeDataset(sel["test"], size), batch, False, args.workers)
-            probs, yt = _predict(model, te, device, d)
+            probs, yt = _predict(model, te, d)
             report["test"][name] = grading_report(yt, probs, k)
             idx = [i for i, r in enumerate(parts["test"]) if row_grades(r)[d] is not None]
             full = np.full((n_te, k), np.nan, np.float32)

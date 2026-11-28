@@ -24,12 +24,11 @@ import json
 from pathlib import Path
 
 import numpy as np
-import torch
 
 from .config import DISEASES, N_CLASSES
 from .data import GradeDataset, loader
 from .metrics import auroc, macro_f1, mcc, qwk
-from .train import load_model, predict
+from .train import load_model, predict, softmax
 
 TASK_DISEASE = {"glaucoma_binary": "Glaucoma", "amd_detection": "AMD", "dr_referable": "DR"}
 
@@ -58,19 +57,17 @@ def binary_metrics(y, pred, score):
 
 
 def run_external(args):
-    """args: ckpt, csv, task, disease (for task grades), device, batch, out."""
-    device = torch.device(args.device)
-    model, cfg = load_model(args.ckpt, device)
+    """args: ckpt, csv, task, disease (for task grades), batch, out."""
+    model, cfg = load_model(args.ckpt)
     rows = read_rows(args.csv)
     disease = TASK_DISEASE.get(args.task, args.disease)
     if disease is None:
         raise SystemExit("--disease is needed for task grades")
     d = DISEASES.index(disease)
     k = N_CLASSES[d]
-    # the grading CSV readers expect disease columns; labels are handled here instead
-    items = [{"image": r["image"]} for r in rows]
-    logits, _, _, _ = predict(model, loader(GradeDataset(items, cfg.image_size), args.batch, False), device)
-    probs = torch.softmax(logits[d], 1).numpy()
+    items = [{"image": r["image"]} for r in rows]        # labels are handled here, not by the dataset
+    logits, _, _, _ = predict(model, loader(GradeDataset(items, cfg.image_size), args.batch, False))
+    probs = softmax(logits[d])
     pred = probs.argmax(1)
     res = {"task": args.task, "disease": disease, "checkpoint": str(args.ckpt), "n": len(rows),
            "predicted_class_counts": np.bincount(pred, minlength=k).tolist()}

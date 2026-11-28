@@ -1,6 +1,6 @@
 """Sec. 3.2-3.3 and Table 4 - source-specific label encoding, cohort assembly and splitting.
 
-No torch needed. Grades are stored 0-based ("clinical Levels 1-4 are coded 0-3"):
+No deep-learning framework needed. Grades are stored 0-based ("clinical Levels 1-4 are coded 0-3"):
 
     BMRD_DR        Levels 1-4              -> 0..3
     Messidor       grades 0-3              -> 0..3        (0->1, 1->2, 2->3, 3->4 in Level terms)
@@ -32,7 +32,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-DISEASES = ("DR", "Glaucoma", "AMD")   # duplicated from config.py so this module needs no torch
+DISEASES = ("DR", "Glaucoma", "AMD")   # duplicated from config.py so this module stays framework-free
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
 
 

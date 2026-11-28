@@ -1,8 +1,11 @@
-"""SpectraRet (Fig. 3), one file per module.
+"""SpectraRet (Fig. 3) in TensorFlow 2.17 / Keras 3, one file per module.
 
 Model (Fig. 3)
     config.py               constants, Config, presets (final model, earlier model, control arms)
-    backbones.py            ImageNet MobileNetV2 and Swin-V2-Tiny from torchvision
+    layers.py               shared Keras layers (matmul attention, MLP, drop path, ECA, ...)
+    backbones.py            ImageNet MobileNetV2 (keras.applications), Swin-V2-T and ViT-B/16
+    swin_v2.py              Swin Transformer V2 in Keras (torchvision weights, converted once)
+    vit.py                  ViT-B/16 in Keras (torchvision weights, converted once)
     segmentation.py         Stage 1: modified DeepLabV3+ and the mask applied to the image
     lsd.py                  LSD: undecimated lifting decomposition into bands B1..B4
     cnn_stream.py           DSP: frozen MobileNetV2 stream (B1, B2, B3)
@@ -42,14 +45,16 @@ Experiments
     figures.py              Figs. 2 and 4-8
     selftest.py             random-tensor self-test of every module
 
-The torch-free modules (cohort, masks, prestudy, stats, figures) import without torch.
+The framework-free modules (cohort, masks, prestudy, stats, metrics; figures 2 and 5-8) import
+without TensorFlow. tools/convert_torchvision_weights.py is the only file that uses PyTorch,
+once, to read torchvision's ImageNet checkpoints.
 """
 from __future__ import annotations
 
 __all__ = ["Config", "PRESETS", "DISEASES", "N_CLASSES", "SpectraRet", "Output"]
 
 
-def __getattr__(name):                                  # lazy, so torch-free modules need no torch
+def __getattr__(name):                                  # lazy, so framework-free modules need no TensorFlow
     if name in ("Config", "PRESETS", "DISEASES", "N_CLASSES"):
         from . import config
         return getattr(config, name)

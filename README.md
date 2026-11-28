@@ -5,18 +5,36 @@ Classification*. A fixed segmenter masks the fundus photograph, a fixed lifting 
 splits it into four spatial-frequency bands, a frozen MobileNetV2 reads bands 1–3 and a fine-tuned
 SwinECAT reads bands 3–4, and the averaged band tokens feed DR, glaucoma and AMD heads.
 
-Everything runs from `main.py`; `python main.py --help` lists the commands, and every module
-under `spectraret/` begins with the paper section it implements.
+The code is TensorFlow 2.17 with Keras 3, the framework named in the paper. Everything runs
+from `main.py`; `python main.py --help` lists the commands, and every module under
+`spectraret/` begins with the paper section it implements.
 
 ## Install
 
 ```bash
-pip install -r requirements.txt        # torch, torchvision, numpy, pillow, scipy, scikit-learn,
-                                       # opencv-python, PyWavelets; optional timm, matplotlib
+pip install -r requirements.txt        # tensorflow 2.17, keras 3, numpy<2, pillow, scipy, scikit-learn,
+                                       # opencv-python, PyWavelets, matplotlib
+```
+
+Keras has no ImageNet Swin-V2-Tiny (the SwinECAT stream) or ViT-B/16 (XV-AMD), so both are
+implemented in Keras layer for layer like torchvision's models, and torchvision's ImageNet
+weights are converted once. This is the only step that needs PyTorch:
+
+```bash
+pip install torch torchvision          # only for the conversion
+python tools/convert_torchvision_weights.py --model swin_v2_t --verify   # -> ~/.keras/spectraret/
+python tools/convert_torchvision_weights.py --model vit_b_16 --verify    # only for XV-AMD
+```
+
+`--verify` checks that the Keras model reproduces torchvision's output (Swin-V2-T: max
+difference 2e-5). Set `$SPECTRARET_WEIGHTS` to keep the files elsewhere. All other ImageNet
+weights (MobileNetV2 and the ten frozen CNNs) come from `keras.applications`.
+
+```bash
 python main.py demo                    # self-test of every module on random tensors (no data needed)
 ```
 
-`cohort`, `check-splits`, `labelme`, `prestudy`, `stats` and figures 2 and 5–8 run without torch.
+`cohort`, `check-splits`, `labelme`, `prestudy`, `stats` and figures 2 and 5–8 run without TensorFlow.
 
 ## Data formats
 
@@ -63,20 +81,30 @@ A typical final-model comparison (five folds, two seeds):
 python main.py cohort --inventory inventory.csv --out folds
 python main.py train-seg --csv seg.csv --out runs/stage1
 python main.py cv --folds "folds/fold_*.csv" --seeds 0 1 --arm final --preset final \
-                  --seg-ckpt runs/stage1/stage1_best.pt --out runs/cv
+                  --seg-ckpt runs/stage1/stage1_best.weights.h5 --out runs/cv
 python main.py cv --folds "folds/fold_*.csv" --seeds 0 1 --arm raw_control --preset raw_control --out runs/cv
 python main.py cv --folds "folds/fold_*.csv" --seeds 0 1 --arm swinecat --kind finetune --model swinecat --out runs/cv
 python main.py stats --runs runs/cv/runs.csv --reference raw_control --out runs/cv/stats.json
 ```
 
+Checkpoints are Keras weight files: `stage1_best.weights.h5` (Stage 1) and `best.weights.h5`
+with its configuration in `best.json` (Stage 2); `--ckpt` takes either file.
+
 ## Notes on the implementation
 
-- The paper trained SpectraRet and the CNN baselines in TensorFlow 2.17 / Keras 3. This code is
-  PyTorch throughout, with torchvision ImageNet weights (timm for Xception and Inception-ResNet-v2),
-  so parameter and MAC counts differ slightly from Table 19.
-- MedViT V2, MSTNet and AES-Net are rebuilt from their papers' descriptions, with widths chosen to
-  match the Table 19 parameter counts (29.46 M, 17.90 M and 20.90 M against 29.57 M, 17.88 M and
-  20.81 M). They are not the original authors' code. XV-AMD is an ImageNet ViT-B/16 (85.8 M).
+- Framework: TensorFlow 2.17 / Keras 3 throughout, channels-last tensors, custom training loops
+  with `tf.GradientTape` and compiled steps. MACs are counted with the TensorFlow profiler;
+  attention is written with plain matmuls so the profiler counts it.
+- Parameter counts follow the Keras convention (BatchNorm statistics included). The ten frozen
+  CNNs (`keras.applications`) reproduce Table 19 exactly, and so does the earlier-model cascade
+  (2.69 / 3.16 / 4.22 / 4.28 M total; 0.43 / 0.90 / 1.96 / 2.02 M trained).
+- Memory: the final model fine-tunes Swin-V2-T on two bands per image. On a 16 GB CPU machine,
+  Stage 2 at batch 16 ran out of memory in our test, while batch 8 trained; the paper's batch 32
+  needs more RAM (or a GPU).
+- MedViT V2, MSTNet and AES-Net are rebuilt in Keras from their papers' descriptions, with widths
+  chosen to match the Table 19 parameter counts (29.50 M, 17.90 M and 20.96 M against 29.57 M,
+  17.88 M and 20.81 M). They are not the original authors' code. XV-AMD is an ImageNet ViT-B/16
+  (85.8 M).
 - Choices the paper leaves open, documented in the code: the formula of the faithfulness loss; the
   earlier no-spectral control (frozen CNN on the raw image, no transformer stream); CSF being part
   of the first inverted arm; the MC-dropout rate of the Stage 1 decoder variant (default 0.2); and

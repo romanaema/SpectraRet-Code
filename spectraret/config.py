@@ -7,8 +7,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import torch.nn as nn
-
 DISEASES = ("DR", "Glaucoma", "AMD")
 N_CLASSES = (4, 4, 3)                     # DR 4 levels, Glaucoma 4, AMD 3
 SEG_CHANNELS = ("MA", "HEM", "HE", "SE", "IRMA", "NV", "Drusen", "GA", "CNV", "OD", "OC")
@@ -56,7 +54,7 @@ class Config:
     lambda_sparsity: float = 0.05  # routing-entropy penalty, learned DSR only
     lambda_faith: float = 0.0      # faithfulness loss: implemented, never activated (needs learned DSR)
     faith_top_k: int = 2
-    pretrained: bool = True        # ImageNet weights for MobileNetV2 and Swin-V2-T
+    pretrained: bool = True        # ImageNet weights for MobileNetV2 (Keras) and Swin-V2-T (converted)
 
 
 _EARLY = {"use_seg": False, "transformer": "compact"}   # earlier model: no Stage 1, compact transformer
@@ -96,8 +94,7 @@ def build_config(preset: str = "final", **overrides) -> Config:
     return cfg
 
 
-def count_params(module: nn.Module) -> tuple[int, int]:
-    """(total, trained) parameter counts."""
-    total = sum(p.numel() for p in module.parameters())
-    trained = sum(p.numel() for p in module.parameters() if p.requires_grad)
-    return total, trained
+def count_params(model) -> tuple[int, int]:
+    """(total, trained) weight counts of a Keras model (BatchNorm statistics included)."""
+    from .layers import count_params as _count
+    return _count(model)
